@@ -1,35 +1,175 @@
 import json
 import requests
+from urllib.parse import urlparse, urlunparse
 
 class LLMService:
-    def __init__(self, url, model="llama3:8b-instruct-q4_K_M"):
-        self.url = url
+    def __init__(self, url, model="llama3:8b"):
+        self.url = url.rstrip('/')
         self.model = model
+        self.last_endpoint = None
+        self.endpoint_attempts = []
+
+    def _get_endpoint_candidates(self):
+        parsed = urlparse(self.url)
+        base = urlunparse((parsed.scheme, parsed.netloc, '', '', '', ''))
+
+        candidates = []
+        common_suffixes = [
+            '/api/chat', '/v1/chat/completions', '/v1/chat', '/chat',
+            '/api/completions', '/v1/completions', '/complete', '/generate',
+            '/api/generate', '/v1/generate', '/openai/v1/chat/completions'
+        ]
+
+        if any(self.url.endswith(suffix) for suffix in common_suffixes):
+            candidates.append(self.url)
+
+        candidates.extend([
+            base + '/api/chat',
+            base + '/v1/chat/completions',
+            base + '/v1/chat',
+            base + '/chat',
+            base + '/api/completions',
+            base + '/v1/completions',
+            base + '/complete',
+            base + '/generate',
+            base + '/api/generate',
+            base + '/v1/generate',
+            base + '/openai/v1/chat/completions',
+            base,
+        ])
+
+        # Deduplicate while preserving order
+        seen = set()
+        unique = []
+        for url in candidates:
+            if url not in seen:
+                seen.add(url)
+                unique.append(url)
+        return unique
+
+    def _build_payload(self, endpoint, messages, temperature):
+        if endpoint.endswith('/v1/chat/completions'):
+            return {
+                "model": self.model,
+                "messages": messages,
+                "temperature": temperature,
+            }
+
+        return {
+            "model": self.model,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": temperature, "top_p": 0.95, "repeat_penalty": 1.2, "repeat_penalty_last_n": 40},
+            "messages": messages
+        }
+
+    def _extract_content(self, response):
+        try:
+            data = response.json()
+        except ValueError:
+            return response.text
+
+        if isinstance(data, dict):
+            if isinstance(data.get("message"), dict):
+                return data["message"].get("content")
+            if isinstance(data.get("choices"), list) and data["choices"]:
+                choice = data["choices"][0]
+                if isinstance(choice, dict):
+                    if isinstance(choice.get("message"), dict):
+                        return choice["message"].get("content")
+                    if isinstance(choice.get("content"), str):
+                        return choice.get("content")
+            if isinstance(data.get("response"), dict):
+                return data["response"].get("content")
+            if isinstance(data.get("response"), str):
+                return data["response"]
+            if isinstance(data.get("content"), str):
+                return data["content"]
+            if isinstance(data.get("result"), dict):
+                return data["result"].get("content")
+            if isinstance(data.get("results"), list) and data["results"]:
+                first = data["results"][0]
+                if isinstance(first, dict):
+                    return first.get("content") or (first.get("message") or {}).get("content")
+
+        return None
+
+    def _parse_response(self, response):
+        content = self._extract_content(response)
+        if isinstance(content, str):
+            content = content.strip()
+            if content.startswith('{') and content.endswith('}'):
+                try:
+                    return json.loads(content)
+                except json.JSONDecodeError:
+                    pass
+            start = content.find('{')
+            end = content.rfind('}') + 1
+            if start != -1 and end != 0:
+                try:
+                    return json.loads(content[start:end])
+                except json.JSONDecodeError:
+                    pass
+        return None
 
     def _talk_to_llm(self, messages, temperature=0.7):
-        try:
-            response = requests.post(self.url, json={
-                "model": self.model,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": temperature, "top_p": 0.95, "repeat_penalty": 1.2, "repeat_penalty_last_n": 40},
-                "messages": messages
-            }, timeout=60)
-            
-            content = response.json()["message"]["content"]
-            return json.loads(content)
-        
-        except (json.JSONDecodeError, KeyError, requests.exceptions.RequestException) as e:
-            print(f"Error processing LLM response: {e}")
+        last_exception = None
+        self.endpoint_attempts = []
+
+        for endpoint in self._get_endpoint_candidates():
+            payload = self._build_payload(endpoint, messages, temperature)
+            attempt = {"endpoint": endpoint, "status": None, "error": None, "response_text": None}
             try:
-                content_str = response.json()["message"]["content"]
-                start = content_str.find('{')
-                end = content_str.rfind('}') + 1
-                if start != -1 and end != -1:
-                    return json.loads(content_str[start:end])
-            except Exception:
-                 return {"chat": f"LLM Connection Error: {e}", "move": None, "new_mood": None}
-            return {"chat": f"LLM Connection Error: {e}", "move": None, "new_mood": None}
+                response = requests.post(endpoint, json=payload, timeout=60)
+                attempt["status"] = response.status_code
+
+                if response.status_code == 404:
+                    attempt["response_text"] = response.text[:1000]
+                    self.endpoint_attempts.append(attempt)
+                    last_exception = requests.exceptions.HTTPError(f"404 Not Found for {endpoint}")
+                    continue
+                response.raise_for_status()
+
+                parsed = self._parse_response(response)
+                if parsed:
+                    self.last_endpoint = endpoint
+                    self.endpoint_attempts.append({**attempt, "response_text": response.text[:1000]})
+                    print(f"✅ LLM endpoint selected: {endpoint}")
+                    return parsed
+
+                try:
+                    fallback_data = response.json()
+                    if isinstance(fallback_data, dict) and fallback_data.get("chat"):
+                        self.last_endpoint = endpoint
+                        self.endpoint_attempts.append({**attempt, "response_text": response.text[:1000]})
+                        print(f"✅ LLM endpoint selected: {endpoint}")
+                        return fallback_data
+                except ValueError:
+                    pass
+
+                attempt["response_text"] = response.text[:1000]
+                self.endpoint_attempts.append(attempt)
+                return {"chat": "LLM Connection Error: unexpected LLM response format.", "move": None, "new_mood": None}
+
+            except requests.exceptions.RequestException as e:
+                attempt["error"] = str(e)
+                self.endpoint_attempts.append(attempt)
+                print(f"LLM request failed for {endpoint}: {e}")
+                last_exception = e
+            except (json.JSONDecodeError, KeyError) as e:
+                attempt["error"] = str(e)
+                self.endpoint_attempts.append(attempt)
+                print(f"Error processing LLM response from {endpoint}: {e}")
+                last_exception = e
+
+        err_message = last_exception or Exception("No reachable LLM endpoint")
+        return {"chat": f"LLM Connection Error: {err_message}", "move": None, "new_mood": None}
+
+    def get_last_endpoint(self):
+        return self.last_endpoint
+
+    def get_endpoint_attempts(self):
+        return self.endpoint_attempts
 
     def _build_system_prompt(self, context):
         if context.get('special_persona_mode') == 'GLaDOS':

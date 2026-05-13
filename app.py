@@ -17,7 +17,7 @@ from background_modes import AutoModeThread, auto_mode_logic, milking_mode_logic
 
 # ─── INITIALIZATION ───────────────────────────────────────────────────────────────────────────────────
 app = Flask(__name__)
-LLM_URL = "http://127.0.0.1:11434/api/chat"
+LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:11434")
 settings = SettingsManager(settings_file_path="my_settings.json")
 settings.load()
 
@@ -292,6 +292,14 @@ def get_ui_updates_route():
 @app.route('/get_status')
 def get_status_route():
     return jsonify({"mood": current_mood, "speed": handy.last_stroke_speed, "depth": handy.last_depth_pos})
+
+@app.route('/llm_status')
+def llm_status_route():
+    return jsonify({
+        "configured_url": LLM_URL,
+        "effective_endpoint": llm.get_last_endpoint(),
+        "endpoint_attempts": llm.get_endpoint_attempts(),
+    })
 
 @app.route('/set_depth_limits', methods=['POST'])
 def set_depth_limits_route():
